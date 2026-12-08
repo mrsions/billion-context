@@ -17,7 +17,38 @@ jobs:
     if: github.repository == 'mrsions/billion-context' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     steps:
-      - name: Sync upstream into base
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh api --method POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=base
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: base
+          fetch-depth: 0
+
+      - name: Sync upstream code without upstream workflows
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags https://github.com/ranxianglei/billion-context.git refs/heads/master
+          upstream=$(git rev-parse FETCH_HEAD)
+          base=$(git rev-parse origin/base)
+          previous=$(git show -s --format='%(trailers:key=Upstream-Commit,valueonly)' "$base")
+          if [[ -z "$previous" ]]; then
+            previous=$(git merge-base "$base" "$upstream")
+          fi
+          if ! git merge-base --is-ancestor "$previous" "$upstream" ||
+             ! git diff --quiet "$previous" "$base" -- . ':(top,exclude).github/workflows'; then
+            echo "::error::Upstream history diverged or base has local code changes. Inspect before syncing."
+            exit 1
+          fi
+          (
+            export GIT_INDEX_FILE="$RUNNER_TEMP/sync-base.index"
+            git read-tree "$base"
+            git restore --source="$upstream" --staged -- . ':(top,exclude).github/workflows'
+            tree=$(git write-tree)
+            if [[ "$tree" == "$(git rev-parse "$base^{tree}")" ]]; then
+              echo "No upstream changes outside .github/workflows"
+              exit 0
+            fi
+            snapshot=$(git commit-tree "$tree" -p "$base" -m 'chore(sync): import upstream code' -m "Upstream-Commit: $upstream")
+            git diff --exit-code "$base" "$snapshot" -- .github/workflows
+            git push origin "$snapshot:refs/heads/base"
+          )
