@@ -1,5 +1,5 @@
 import http from "node:http";
-import type { AbsorbConfig, CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
+import type { AbsorbConfig, CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts, RenderStrategy } from "acp-kernel";
 import { defaultCountTokens, buildBlockOpsSystemPrompt, renderNudgeText, viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import { coreToResponses, injectResponsesDeveloperMessage, type BiliMessage, type ResponseInputItem, type ResponsesProjection, type ResponsesRequestBody } from "acp-kernel/wire";
@@ -79,6 +79,7 @@ export async function prepareResponses(
     visibilityMarkers: boolean,
     billingUpstream?: string,
     decide?: DecideConfig,
+    isReprepare = false,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const inboundMessageCount = Array.isArray(parsed.input) ? parsed.input.length : 1;
@@ -128,6 +129,15 @@ export async function prepareResponses(
     // projection so the real upstream never sees a field it does not know.
     // (Same discipline as the openai twin.)
     let incomingMsgIds = (parsed as unknown as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
+    // envelope append hands the short [anchor,…tail] id list via
+    // handoff.incomingTailIds (NOT incomingMsgIds). Keep it in a separate
+    // variable so the shared stage-0 incremental-pin branch
+    // (pluginMode && incomingTailIds) fires exactly as in the openai lane —
+    // collapsing it into incomingMsgIds (the old `??`) left BOTH stage-0 pin
+    // branches unreachable for append, so the tail ids were recorded empty and
+    // the next turn's anchor (a previous tail id) never resolved →
+    // envelope_reanchor 400.
+    let incomingTailIds: string[] | undefined;
     const incomingSeqsRaw = incomingSeqsOf(parsed);
     delete (parsed as unknown as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
     delete (parsed as unknown as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
@@ -219,7 +229,13 @@ export async function prepareResponses(
     // first-wins and would silently ignore the new relay's route settings).
     const responsesTextProtocol = FORCE_TEXT_PROTOCOL ||
         resolveCompressProtocol(opts.routes, upstreamOrigin) === "marker";
-    const renderTags: "text-only" | "none" = knobRenderNone() || isCompactionTrigger ? "none" : "text-only";
+    // #8523: responses tool results are plain string content on this wire too,
+    // so a leading <acp> line is wire-safe (aligned with the anthropic/openai
+    // lanes). Structured (image) tool results must NEVER carry a tag — the host
+    // rebuild (responses-tool-output.ts) keeps them byte-identical to the client
+    // original; their position rides the turn-level anchors + ref continuity
+    // documented in the acpTags prompt.
+    const renderTags: RenderStrategy = knobRenderNone() || isCompactionTrigger ? "none" : "text-plus-tool-result";
 
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
     // read at end-of-prepare to decide whether the debounce still needs a shot).
@@ -342,9 +358,13 @@ export async function prepareResponses(
         // exactly as the openai lane does (same shared stage-0 helper).
         if (env !== undefined) {
             checkAppendAnchor(env, sessionId);
-            checkAppendReplay(env, sessionId);
+            // #8452 fold-rebuild: skip the replay fence for the internal
+            // post-fold re-prepare (same envelope, tail already recorded);
+            // a genuine client replay stays fenced.
+            if (!isReprepare) checkAppendReplay(env, sessionId);
             const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
-            incomingMsgIds = handoff.incomingMsgIds ?? handoff.incomingTailIds;
+            incomingMsgIds = handoff.incomingMsgIds;
+            incomingTailIds = handoff.incomingTailIds;
             log("info", `[${sessionId}] envelope: ${env.cmd} anchor=${env.anchorId ?? "-"} entries=${env.ids.length} — ids pinned ${env.cmd === "create" ? "positionally" : "anchored at the tail"}`);
         }
         // Mode 2 (#8276): responses-lane WIRE-NATIVE identity. No client-pushed
@@ -353,10 +373,15 @@ export async function prepareResponses(
         // aligned to the projection's wire groups, all-or-nothing. Feeds the
         // SAME runStage0 consumer below (incomingMsgIds), so codex gets exact
         // host ids instead of content-derived h_ with zero client change.
-        if (incomingMsgIds === undefined && featureEnabled("responsesWireIds")) {
+        // `wireNative` marks this provenance so stage-0 pins it even without
+        // pluginMode — a proxy codex turn has no other identity channel, and
+        // dropping the lift would send every egress-on turn to h_ → 400.
+        let wireNative = false;
+        if (incomingMsgIds === undefined && incomingTailIds === undefined && featureEnabled("responsesWireIds")) {
             const wireIds = extractResponsesWireIds(parsed.input, msgs);
             if (wireIds !== undefined) {
                 incomingMsgIds = wireIds;
+                wireNative = true;
                 log("info", `[${sessionId}] responses wire-native: lifted ${wireIds.length} stable input[].id(s) — host identity, not content-hash`);
             }
         }
@@ -381,8 +406,10 @@ export async function prepareResponses(
             lane: "responses",
             msgs,
             incomingMsgIds,
+            incomingTailIds,
             incomingSeqs,
             pluginMode,
+            wireNative,
             // Identity consolidation (discussions/7591): egress-on sessions
             // carry no conversations row — the in-memory metadata field is
             // the row's source of truth, use it instead of the store lookup.
@@ -714,6 +741,14 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
                     reanchor: envDebug?.cmd === "create",
+                    // 2026-12-10 (owner ruling — previous_response_id as identity anchor): the chain
+                    // declaration rides the body; the storage layer faults it
+                    // (400 + chain_anchor_unresolved, nothing recorded) when
+                    // this turn's diff would rewrite or retire ledger rows —
+                    // an unverifiable anchor and a corrupting tail-only
+                    // record in one check (see recordEgressTurn chainDeclared).
+                    // A clean full resend carrying the id is unaffected.
+                    chainDeclared: typeof parsed.previous_response_id === "string" && parsed.previous_response_id !== "",
                 });
                 if (recorded !== null && egressSwapApplied) {
                     const rebuilt = rebuildCoreFromLog(recorded);

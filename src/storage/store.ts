@@ -3153,6 +3153,35 @@ export class UnifiedStore {
         return Number(row.mx) || 0;
     }
 
+    /** #8514 defense (sticky tier): has this session EVER held a real,
+     *  client-issued msgid? The op log is append-only, so a single I row with
+     *  a non-empty, non-`egress-system` msgid is durable proof — a FOLD that
+     *  retires those rows (egress_flow D ops + block summary) cannot demote a
+     *  host session back to idless, which is exactly the view-based
+     *  `ledgerHasHostIds` check's blind spot. Only an operator reset (which
+     *  deletes the rows) clears the proof. Bounded: an index scan that stops
+     *  at the first match (LIMIT 1); an idless session scans its own rows once.
+     *
+     *  SERVER-ISSUED ids are NOT client proof and are excluded: `egress-system`
+     *  (the system row), `''` (the #8514 demoted-h_ identity), and the fold's
+     *  `acp_summary_<blockId>` summary carrier. The carrier is minted by the
+     *  SERVER at fold time, so counting it would arm this sticky gate on a
+     *  session that NEVER carried a client id — the first fold of a pure
+     *  #8514 idless session would then 400 every subsequent legitimate
+     *  kernel-minted message (a session-level false-positive brick). The
+     *  `acp_summary_` prefix is the kernel's reserved anchor namespace (see
+     *  msgid-pin.ts RESERVED_PREFIX); no client id can carry it. */
+    egressHasHostMsgid(sessionId: string): boolean {
+        const row = this.db.prepare(
+            `SELECT 1 AS hit FROM egress_flow
+              WHERE session_id = ? AND row_type = 'I'
+                AND msgid IS NOT NULL AND msgid <> '' AND msgid <> 'egress-system'
+                AND msgid NOT GLOB 'acp_summary_*'
+              LIMIT 1`,
+        ).get(sessionId);
+        return row !== undefined;
+    }
+
     /** #8439: does the element (msgid) have a compress tool-call row in the
      *  flow HISTORY (an I row recorded in any earlier batch)? The D-gate's
      *  hidden-compress-exchange residue exemption probes this to tell "the

@@ -76,6 +76,16 @@ export interface Stage0Input {
      *  last measured T, openai wire). */
     incomingTailIds?: string[] | null;
     pluginMode: boolean;
+    /** #8276 mode-2 provenance: the declared ids were lifted off the
+     *  responses WIRE (input[].id) by the lane's wire-native harvester, not
+     *  pushed on a plugin channel. Proxy-mode codex never stamps headers —
+     *  the lift IS its identity channel, so the pin consumes these ids
+     *  exactly like the plugin-mode declared array (without this, the lifted
+     *  ids died here and the egress recorder wrote content-hash h_ rows →
+     *  the #8452 identity hard gate 400'd every proxy-mode codex turn).
+     *  The R3 fault path stays plugin-gated (armed0 below): a broken lift
+     *  degrades to content-derived ids, never a 400. */
+    wireNative?: boolean;
     /** Identity consolidation (discussions/7591): the lane's IN-MEMORY
      *  conversation-bound verdict for an egress-on session
      *  (metadata.pluginAgent set → bound). When provided it REPLACES the
@@ -116,7 +126,7 @@ export interface Stage0Result {
 }
 
 export function runStage0(opts: Stage0Input): Stage0Result {
-    const { sessionId, lane, msgs, incomingMsgIds, incomingSeqs, incomingTailIds, pluginMode, wpHit, log } = opts;
+    const { sessionId, lane, msgs, incomingMsgIds, incomingSeqs, incomingTailIds, pluginMode, wireNative, wpHit, log } = opts;
     // Identity consolidation (discussions/7591): the lane-supplied
     // conversation-bound verdict (egress-on sessions — no conversations row
     // exists or will ever exist for them) wins; otherwise the legacy store
@@ -194,8 +204,12 @@ export function runStage0(opts: Stage0Input): Stage0Result {
     // array is captured pre-watermark (prepare-openai:83) and aligns to the
     // FULL view length on hit exactly as on miss, so validation and the pin
     // are unchanged; only the R3 consequences stay behind the `armed` gate.
-    if (pluginMode && declaredIds !== null) {
-        if (rollout) {
+    if ((pluginMode || wireNative) && declaredIds !== null) {
+        // wireNative rides the LIFT's own gate (responsesWireIds), not the
+        // plugin-lane rollout: proxy-mode codex has no other identity channel,
+        // and stripping its wire ids here would send every egress-on turn
+        // back to h_ → 400. R3 stays plugin-gated (armed0 below).
+        if (rollout || wireNative) {
             if (fullForm) {
             // Wire form when the declared length is the GROUP count (a split
             // group guarantees group count < core count, so the two modes
@@ -717,6 +731,20 @@ function tryEgressPin(
         } else {
             log("info", `[${sessionId}] [2x2:${lane}] egress pin: inconsistent client/ledger offset (matched=${matched.length}) — reanchor now`);
         }
+    } else {
+        // Zero overlap (matched=0): the client's incremental tail carries a
+        // RETIRED anchor (folded into a summary, gone from the live ledger)
+        // plus fresh increments — e.g. dsh-IR-CB: a fold retires the anchor,
+        // then the next incremental append anchors on it. matched-based d is
+        // unavailable, and d=0 is only correct for the FULL form (L==V). For a
+        // short tail (L<V) the fresh increments past the ledger would read
+        // tailIds[k] with k>=L → undefined → rows record with empty msgids →
+        // the next turn anchors on an empty id → envelope_reanchor 400 bricks
+        // the session. Align the list to the END of the view instead: the last
+        // list id is the client's newest message, which is also the last view
+        // element, so d = L - V (full form L==V keeps d=0, anchored cases are
+        // untouched).
+        d = tailIds.length - viewEls.length;
     }
     if (!anchored) {
         log("debug", `[${sessionId}] [2x2:${lane}] egress pin: no consistent overlap (list=${tailIds.length}, view=${viewEls.length}, ledger=${ledgerEls.length}) — reanchor now (append-all)`);
@@ -760,6 +788,19 @@ function tryEgressPin(
         // ledger already grew z1) fell through to the list slot and mis-stamped
         // the view's z1 element with u2.
         const viewElem = elementOfCore(msgs[el.cores[0]!]!.id).element;
+        // #8402 identity-at-rank, hoisted out of the `anchored` gate: a view element
+        // whose own id EQUALS ledgerEls[k] IS that ledger message (ids are never
+        // reused), so it takes the canonical ledger id regardless of whether this turn
+        // anchored. After a fold the client's incremental tail carries a retired anchor
+        // (folded into a summary) + new messages → zero overlap → matched=0 → d=0 →
+        // REANCHOR_NOW; without this guard the client's short tail list is stamped from
+        // view index 0, clobbering the healthy post-fold ledger prefix (seq1..N) with the
+        // tail ids → the egress-authority probe then fails and the session bricks. The
+        // MINTED_ROW_RE guard keeps a genuinely h_-poisoned ledger (viewElem is h_) on the
+        // re-anchor path so the client's real ids still heal it.
+        if (k < ledgerEls.length && viewElem === ledgerEls[k] && !MINTED_ROW_RE.test(viewElem)) {
+            return elHostId.get(ledgerEls[k]!) ?? undefined;
+        }
         if (anchored && k < ledgerEls.length && (j < 0 || matchedJ.has(j) || viewElem === ledgerEls[k])) {
             return elHostId.get(ledgerEls[k]!) ?? undefined; // fold-summary rank → content-derived
         }
