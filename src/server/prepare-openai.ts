@@ -46,7 +46,7 @@ import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } f
 import { SessionStore } from "../persist.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
-import { assertEnvelopeRequiredForRecord, buildAck, checkAppendAnchor, checkAppendReplay, checkCreateNotFirst, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { assertEnvelopeRequiredForRecord, buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { applyImageRescalePass } from "../image-rescale.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
@@ -310,7 +310,7 @@ export async function prepareOpenai(
     let s0PinMode: "full" | "incremental" | null = null;
     // Envelope identity for the egress_debug ids plane (discussions/7978) — hoisted
     // the same way; `env` itself is scoped to the try.
-    let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
+    let envDebug: { cmd: "create" | "append"; anchorId?: string; anchorRid?: number; entries: number } | undefined;
     try {
         // Plugin envelope (discussions/7978, v5) — MINIMAL BODY (owner
         // ruling 2026-11-30): an envelope session's body carries ONLY
@@ -326,7 +326,7 @@ export async function prepareOpenai(
         // byte-exact — the client never re-ships old content) + the new
         // tail. Legacy bodies (messages present) flow through untouched.
         const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "openai", sessionId) : undefined; // P1: malformed -> 400
-        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, entries: env.ids.length };
+        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, anchorRid: env.anchorRid, entries: env.ids.length };
         // Set when the minimal-body splice runs (element counts for the
         // pin block below; a full-body append keeps the legacy loose check).
         let envSpliced: { prefixEls: number } | undefined;
@@ -424,6 +424,10 @@ export async function prepareOpenai(
             // ONLY — a non-empty ledger is a hard 400; skipped for the internal
             // re-prepare (#8452) exactly like the replay fence below.
             if (!isReprepare) checkCreateNotFirst(env, sessionId);
+            // Base-echo consistency fence (owner ruling 2026-12-16 m02371): the
+            // client's echoed base must match the server's current base, else the
+            // client restarted/forked → 400. Skipped for the internal re-prepare.
+            if (!isReprepare) checkBaseMatches(env, sessionId);
             checkAppendAnchor(env, sessionId); // anchor id must be a LIVE ledger row -> else 400 reanchor
             // #8452 fold-rebuild: a server-side re-prepare (post-fold rebuild)
             // re-injects the SAME envelope whose tail the first prepare already
@@ -571,7 +575,7 @@ export async function prepareOpenai(
         // m + rid are one space from the very first turn — no restart
         // re-tagging, no foreign-tag drift). Same reference when the plane
         // is off or nothing changes.
-        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined);
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { reanchor: envDebug?.cmd === "create" });
 
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),
@@ -1285,7 +1289,7 @@ export async function prepareOpenai(
             log("warn", `[${sessionId}] egress-serve shadow comparison failed: ${String(err)}`);
         }
     }
-    // Envelope ack (discussions/7978, #8718): `<base_rid>,<server element count>`
+    // Envelope ack (discussions/7978, #8718): `<base_rid>` (#8753 ④ dropped the count field)
     // — base_rid (the last view row's server-issued message number) is the anchor
     // for the client's next append. Stamped only when the gate acted on the field
     // AND this turn's rows actually landed in the op-log (egressRecordOk): a

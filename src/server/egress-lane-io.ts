@@ -49,9 +49,9 @@
 // Rollout gate (egressPlane, default 0 — opt-in per owner ruling 2026-11-24) and each lane's arming condition
 // are owned by the caller.
 
-import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
-import { EgressConcurrentWriteError, diffEgressView } from "../storage/egress-state.js";
+import { EgressConcurrentWriteError, diffEgressView, EGRESS_H_ROOT_RE } from "../storage/egress-state.js";
 import { assertEnvelopeRequiredForRecord, EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
@@ -59,6 +59,7 @@ import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { getStore } from "../persist.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import type { BiliMessage } from "acp-kernel/wire";
+import { acpTag, classifyType, defaultCountTokens, indexToRef, thinkingTokenValue } from "acp-kernel";
 import { elementOfCore } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
@@ -190,7 +191,9 @@ function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
         const toolCallId = typeof message.toolCallId === "string" && message.toolCallId.length > 0
             ? message.toolCallId
             : null;
-        if (toolCallId !== null) return `${element}\u0000tool\u0000tc:${toolCallId}`;
+        // Same call/result family split as egressStructKeys (the diff side)
+        // — both sides must key identity exactly the same (see its comment).
+        if (toolCallId !== null) return `${element}\u0000${message.role === "tool" ? "tool-result" : "tool-call"}\u0000tc:${toolCallId}`;
         const contentType = message.contentType ?? "text";
         const shape = shapeByElement.get(element) ?? "single";
         return `${element}\u0000${shape}\u0000ct:${contentType}`;
@@ -675,11 +678,16 @@ export function stampEgressSeqs(
  *
  * MECHANISM: build the prospective view of THIS turn's conversation and run
  * the real diff against the materialized view — the same function and the
- * same inputs (same view, same ridHighWater = the flow frontier) that
- * recordEgressTurn runs a moment later, so the rids the diff allocates to
- * NEW rows are the ones their I ops will claim. Existing rows keep the
- * rids the diff reads from the materialized view. No second source of
- * truth, no guesswork: the number minted here IS the number recorded.
+ * same inputs (same view, same ridHighWater = the flow frontier, same
+ * reanchor flag) that recordEgressTurn runs a moment later, so the rids the
+ * diff allocates to NEW rows are the ones their I ops will claim. Existing
+ * rows keep the rids the diff reads from the materialized view. No second
+ * source of truth, no guesswork: the number minted here IS the number
+ * recorded — INCLUDING the create/reanchor round, where the diff's
+ * force-retire retires the preflight round's rows and mints fresh rids
+ * (#8774 review F2: without the flag here, a re-prepare round would stamp
+ * the OLD rids into the response while the record force-retires them —
+ * every citation the client echoes back would anchor on a retired row).
  *
  * Same reference returned whenever nothing changed (reference-inequality
  * discriminators, like stampEgressSeqs). Returns the input untouched when
@@ -690,6 +698,7 @@ export function stampEgressRids(
     sessionId: string,
     msgs: readonly BiliMessage[],
     systemText: string | undefined,
+    opts?: { reanchor?: boolean },
 ): BiliMessage[] {
     if (st === null || st === undefined || !egressPlaneGateOn()) return msgs as BiliMessage[];
     let view: EgressViewRow[];
@@ -702,7 +711,7 @@ export function stampEgressRids(
     // on the FRESH `next` rows only — never on `view` (which holds the
     // stored rows' rids) — so this read path writes nothing.
     const next = buildEgressViewRows(msgs, systemText);
-    const ops = diffEgressView(view, next, st.egressStateMaxRid?.(sessionId) ?? 0);
+    const ops = diffEgressView(view, next, st.egressStateMaxRid?.(sessionId) ?? 0, { reanchor: opts?.reanchor === true });
     const sysOffset = next.length - msgs.length;
     let touched = false;
     const out = msgs.map((m, i) => {
@@ -713,6 +722,54 @@ export function stampEgressRids(
         return { ...m, ledgerSeq: n };
     });
     return touched ? out : (msgs as BiliMessage[]);
+}
+
+// #8732 native review lane (R5): the citation-tag stamper.
+//
+// The kernel's render strategies tag only the cores a lane asks for —
+// "text-plus-tool-result" covers contentType text + tool-result, so a
+// REASONING core and a TOOL-CALL core reach the ledger WITHOUT their
+// `<acp ...>ref</acp>` tag. The native review lane's R5 requires EVERY
+// recorded row's bytes text to carry its own row's ref tag; the stamper
+// closes that gap for exactly the cores the kernel skipped.
+//
+// Identity comes from stampEgressRids' prospective stamp: ledgerSeq IS the
+// rid this core's row will get (same diffEgressView the record runs —
+// "the number minted here IS the number recorded"), and indexToRef(ledgerSeq)
+// is the ref the kernel's own assignRefs ledgerSeq path would have minted
+// (refs.ts), so request rows and stamped rows stay consistent.
+//
+// Idless rows are exempt and stay byte-identical: "" and h_-root elements
+// never reach a pinned host lane, and the proxy/idless lanes golden-pin
+// their bytes (R5-proxy checks bytes.id, not tags).
+// #8774: LEADING_ACP_TAG_RE lives in egress-record.ts now — the storage layer
+// owns the declared-rid reading (the diff's rid-first pass and this stamp
+// share ONE definition; a storage→server import would be a cycle).
+
+export function stampEgressCitations(msgs: readonly BiliMessage[]): BiliMessage[] {
+    let touched = false;
+    const out = msgs.map((m) => {
+        const stamped = stampEgressCitation(m);
+        if (stamped !== m) touched = true;
+        return stamped;
+    });
+    return touched ? out : (msgs as BiliMessage[]);
+}
+
+function stampEgressCitation(m: BiliMessage): BiliMessage {
+    const seq = m.ledgerSeq;
+    if (typeof seq !== "number" || !Number.isInteger(seq) || seq < 1) return m;
+    const element = elementOfCore(m.id).element;
+    if (element === "" || EGRESS_H_ROOT_RE.test(element)) return m;
+    const ref = indexToRef(seq);
+    const text = m.text ?? "";
+    // Already tagged with this row's ref (the kernel tagged it, or an earlier
+    // stamp) → leave it. A foreign leading tag is left in place: the new tag
+    // prepends ahead of it, so the row's own ref stays the first match.
+    const leading = LEADING_ACP_TAG_RE.exec(text);
+    if (leading !== null && leading[1] === ref) return m;
+    const tokens = defaultCountTokens(text) + thinkingTokenValue(m.thinkingTokens);
+    return { ...m, text: `${acpTag(ref, tokens, classifyType(m))}\n${text}` };
 }
 
 /**
@@ -759,13 +816,18 @@ export function recordEgressReply(
         // copies the op log verbatim and tail-drops by msgid, and fold
         // coordinates index rows positionally, so extra "" rows break both
         // (every turn's reply would shift lengths and re-light dropped tails).
-        // A ledger holding any host-id row IS a host session; skip it.
+        // A ledger holding any host-id row IS a host session; skip it. The
+        // server-issued carriers (acp_summary_ fold carrier, acp_turn_sep_
+        // ordering separator) are NOT host ids — a record-only / idless lane
+        // that has had an ordering repair mint a separator must still record its
+        // reply (run4 proxy rv4-rv6: the separator flipped ledgerIsHost and the
+        // assistant reply was never appended).
         // #8514 defense: sticky — a session that EVER held a real msgid is a
         // host session even if a fold retired those rows from the view (the
         // view-based check alone would wrongly record a "" reply onto such a
         // session and collide with the idless sentinel — the exact corruption
         // this skip exists to prevent).
-        const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && !r.msgid.startsWith("acp_summary_"))
+        const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && !r.msgid.startsWith("acp_summary_") && !r.msgid.startsWith("acp_turn_sep_"))
             || (st.egressHasHostMsgid?.(sessionId) ?? false);
         if (ledgerIsHost) return false;
         // Idempotency / degenerate-continuation guard (review M3/M1): a reply
@@ -809,15 +871,21 @@ export function recordEgressReply(
             sessionId,
             prev: view,
             baseSeq,
-            conversation: [...requestCore, ...replyMessages],
+            // #8774: the reply rows are SERVER-GENERATED — they enter the view
+            // with the explicit 'res' direction, the same direction the
+            // record-at-generation capture path gives them, so both recorders
+            // agree on a row's source direction without any diff inference.
+            conversation: [...requestCore, ...replyMessages.map((m) => ({ ...m, direction: "res" as const }))],
             systemText,
             nowMs: Date.now(),
             // Record-only (unarmed): the reply is server-generated and trusted,
-            // and an append never trips the armed U/D/I invariants. Keeping it
-            // unarmed also lets generic (proxy/MCP/no-msgid) clients record.
-            // The narrowing above already restricted this to IDLESS ledgers, so
-            // the request re-base guard in recordEgressTurn cannot fire here
-            // (an idless ledger has no host ids) — no bypass is needed.
+            // and an append never trips the armed U/D/I invariants. Since
+            // #8751 this runs for EVERY mode (host included) — the request
+            // re-base guard in recordEgressTurn reconciles the reply's h_ ids
+            // against the orphan rows the record-at-generation pass already
+            // landed (bytes.id carry the canonical base), so a captured reply
+            // never faults a host ledger; the idempotency guard above usually
+            // short-circuits this call anyway (the orphan pass recorded first).
         });
         return recorded.length > before;
     } catch (err) {
