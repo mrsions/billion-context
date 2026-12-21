@@ -99,6 +99,16 @@ test("buildEgressViewRows: deterministic, system row first, content-edit visible
     assert.equal(s[0].type, "acp_summary");
 });
 
+test("buildEgressViewRows: a carrier carrying ledgerSeq gets its rid from it (#9004)", () => {
+  const withSeq = { id: "acp_summary_b1", role: "system" as const, contentType: "text" as const, text: "[Compressed conversation section] kept", ledgerSeq: 5 };
+  const noSeq = { id: "acp_summary_b2", role: "system" as const, contentType: "text" as const, text: "[Compressed conversation section] old" };
+  const rows = buildEgressViewRows([withSeq, noSeq], undefined);
+  const byId = new Map(rows.map((r) => [r.msgid, r]));
+  assert.equal(byId.get("acp_summary_b1")!.rid, 5, "ledgerSeq → rid (binds by rid, no msgid)");
+  assert.equal(byId.get("acp_summary_b2")!.rid, undefined, "no ledgerSeq → no rid (a legacy block books fresh on its first record)");
+  assert.equal(byId.get("acp_summary_b1")!.type, "acp_summary");
+});
+
 test("buildEgressViewRows: a #pN part-split coarsens to ONE shared element msgid (Path A, #7836)", () => {
     // The kernel splits one message into part-cores m1 / m1#p1 / m1#p2
     // (#pN). The op-log msgid must be the ELEMENT id (m1) for every part —
@@ -235,19 +245,20 @@ test("record-only: wire id re-minted onto a different (role,type) → fresh I un
     }
 });
 
-test("record-only: idless (acp_flow placeholder) rows carry no rid identity → a resend enters fresh I, no D (#8908)", () => {
+test("record-only: identity-less (\"\") rows carry no rid identity → a resend enters fresh I, no D (#8908)", () => {
     const H = open();
     try {
         const S = "sess-u-drop";
         const store = H.store;
-        // acp_flow placeholder ids demote to msgid "" (server-issued identity, #8514/#8781)
-        // and carry no rid tag — under rid-only they have no row identity, so even a
-        // resend of identical bytes enters as a fresh I. #8908 retired the normal-path
-        // D: the old rows are LEFT in the append-only flow (no D) and the resend enters
-        // as I. (#8953: the kernel mints acp_flow, never an h_ content hash, on the
-        // egress plane — the placeholder is the production idless identity.)
-        const textA = { id: "acp_flow", role: "assistant", contentType: "text", text: "aaa" };
-        const textB = { id: "acp_flow_1", role: "assistant", contentType: "text", text: "bbb" };
+        // "" ids (#8949: the codec mints no identity on the egress plane) demote
+        // to msgid "" (server-issued identity, #8514/#8781) and carry no rid tag —
+        // under rid-only they have no row identity, so even a resend of identical
+        // bytes enters as a fresh I. #8908 retired the normal-path D: the old rows
+        // are LEFT in the append-only flow (no D) and the resend enters as I.
+        // (#8949: the codec mints "", never an h_ content hash, on the egress
+        // plane — the empty marker is the production idless identity.)
+        const textA = { id: "", role: "assistant", contentType: "text", text: "aaa" };
+        const textB = { id: "", role: "assistant", contentType: "text", text: "bbb" };
         const view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [textA, textB], systemText: "SYS", nowMs: 1000 });
         recordEgressTurn({ store, sessionId: S, prev: view, conversation: [textA, textB], systemText: "SYS", nowMs: 2000 });
         const uCount = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(S) as { c: number }).c;
