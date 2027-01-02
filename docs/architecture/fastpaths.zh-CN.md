@@ -7,13 +7,21 @@
 
 ## 职责
 
-插件宿主（dsh threads、pi、opencode……）每轮把完整历史重发一次。这个模块是一族机制，专治这些回合上重复的 wire 工作——解析、规范转换、快照钉存——同时保证与真做一遍**逐字节一致**。一个请求恒走其中一条路；各路径按构造互斥（形状门 + 粘滞绑定）。
+插件宿主（dsh threads、pi、opencode……）通常每轮重发完整历史。这个模块是一族机制，专治这些回合上重复的 wire 工作——解析、规范转换、快照钉存——同时保证与真做一遍**逐字节一致**。一个请求恒走其中一条路；各路径按构造互斥（形状门 + 粘滞绑定）。
 
 ## 基本原理
 
 - **要么命中、要么完整 legacy——没有中间态。** 任何疑点（坏戳/旧戳、形状不符、失步、熔断）整轮走原封未动的 legacy 路径；legacy 重新盖真值头，客户端一轮收敛。
 - **降级不猜。** 一次验证未过是成本，不是信任快结果的许可证（可用性大于性能，#3128）。
 - **快车道是一个请求的优化，不是新协议。** pf-*/信封头是协议头：出代理前剥掉（`UPSTREAM_HOP_HEADERS`），模型端点永远看不到。
+
+## 车道选择前的 Responses 传输
+
+Persistent 客户端可用宿主私有的 `x-bili-delta-key` 探测仅限回环访问的 `GET /__bili/plugin/responses-delta`。响应只返回版本、前缀字节数和 SHA-256 摘要，不返回前缀内容。支持时，客户端在该路径后拼接原有的 `/bili/…/responses` 路由并 POST。`x-bili-delta-keep` 指定**下一次**保留的前缀长度（解码后的 UTF-8 字节数）。前缀在每轮变化的时间提醒之前结束。
+
+- 首轮或历史有修改时发送完整请求体。前缀一致时，`x-bili-delta-base` 携带摘要，只发送剩余字节，包含新的时间提醒和本轮参数。不支持时按原地址全量发送。
+- 解码后核对会话、路由和基准摘要，按还原后的大小计入请求预算，拼接字节后才进入常规 Responses 流程。仅当本地返回 `409` 且 `x-bili-delta-miss` 与私有键匹配时，才允许全量补发一次。上游响应不触发补发。
+- 每个代理引擎最多在内存中保留 64 个前缀，共计不超过 64 MiB。该优化只减少本地传输，仍会解析还原后的请求、应用当前折叠并按正常格式转发给上游。
 
 ## 工作机制
 
@@ -33,7 +41,7 @@
 
 ## 关键入口
 
-`src/server/fastpath.ts` · `src/server/fastpath-scan.ts`（结构扫描器） · `src/server/threads-lane.ts`（增量） · `src/server/snapshot-render.ts`（D-lane） · `src/agent/pf-channel.ts`（客户端状态机） · `src/agent/incremental-client.ts` · `src/server/lane-decisions.ts`（路由）
+`src/server/responses-delta.ts`（本地传输） · `src/server/fastpath.ts` · `src/server/fastpath-scan.ts`（结构扫描器） · `src/server/threads-lane.ts`（增量） · `src/server/snapshot-render.ts`（D-lane） · `src/agent/pf-channel.ts`（客户端状态机） · `src/agent/incremental-client.ts` · `src/server/lane-decisions.ts`（路由）
 
 ## 相关
 

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import http from "node:http";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import test from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -29,6 +30,8 @@ interface Turn {
 
 interface Harness {
     proxyUrl: string;
+    upstreamUrl: string;
+    upstreamHeaders: http.IncomingHttpHeaders[];
     path: string;
     turn: (t: Turn) => Promise<{ status: number; headers: Headers; body: unknown }>;
     probe: () => Promise<{ status: number; body: unknown }>;
@@ -52,7 +55,9 @@ async function harness(storageMode: "full" | "legacy", opts: { upstreamDelayMs?:
     _setStoreForTest(store);
     _setForTest({});
     const forwarded: Record<string, unknown>[] = [];
+    const upstreamHeaders: http.IncomingHttpHeaders[] = [];
     const upstream = http.createServer((req, res) => {
+        upstreamHeaders.push(req.headers);
         const chunks: Buffer[] = [];
         req.on("data", (chunk: Buffer) => chunks.push(chunk));
         req.on("end", () => {
@@ -107,8 +112,62 @@ async function harness(storageMode: "full" | "legacy", opts: { upstreamDelayMs?:
         const body: unknown = await response.json().catch(() => null);
         return { status: response.status, body };
     };
-    return { proxyUrl, path, turn, probe, markerTurn, markerRaw, forwarded, dir, settle: async () => { await new Promise<void>((resolve) => setTimeout(resolve, (opts.debounceMs ?? 60000) + 40)); }, close: async () => { await new Promise<void>((resolve) => proxy.close(() => resolve())); store.closeQuietly(); await new Promise<void>((resolve) => upstream.close(() => resolve())); } };
+    return { proxyUrl, upstreamUrl, upstreamHeaders, path, turn, probe, markerTurn, markerRaw, forwarded, dir, settle: async () => { await new Promise<void>((resolve) => setTimeout(resolve, (opts.debounceMs ?? 60000) + 40)); }, close: async () => { await new Promise<void>((resolve) => proxy.close(() => resolve())); store.closeQuietly(); await new Promise<void>((resolve) => upstream.close(() => resolve())); } };
 }
+
+test("Responses delta: refreshes the clock, chains opaque bytes and rejects stale or cross-session bases locally", async () => {
+    const h = await harness("legacy");
+    try {
+        const path = `${h.proxyUrl}/__bili/plugin/responses-delta`;
+        const key = "a".repeat(64);
+        const headers = { "x-bili-delta-key": key };
+        const probe = async () => {
+            const r = await fetch(path, { headers });
+            assert.equal(r.status, 200);
+            return await r.json() as { version: number; bytes: number; digest: string };
+        };
+        assert.equal((await fetch(path, { headers: { ...headers, origin: "https://example.org" } })).status, 403);
+        assert.deepEqual(await probe(), { version: 1, bytes: 0, digest: "" });
+        const post = async (body: string, keep: number, base?: string, conversation = "conv-clock") => {
+            const r = await fetch(`${path}/bili/${h.upstreamUrl}/v1/responses`, {
+                method: "POST",
+                headers: {
+                    ...headers, "content-type": "application/json", "x-bili-plugin": "opencode",
+                    "x-bili-plugin-conversation": conversation, "x-bili-delta-keep": String(keep),
+                    ...(base ? { "x-bili-delta-base": base } : {}),
+                },
+                body,
+            });
+            await r.text();
+            return r;
+        };
+        const head = '{"model":"gpt-6.3-astra","input":[{"type":"message","role":"user","content":"안녕🌏"}';
+        const tail = ',{"type":"function_call","name":"a","arguments":"{}","call_id":"call_test"},{"type":"function_call_output","output":"data","call_id":"call_test"}';
+        const clock = (now: string) => `,{"type":"message","role":"developer","content":"<current_time_reminder>${now}</current_time_reminder>"}],"store":false,"stream":false}`;
+        assert.equal((await post(head + clock("first"), Buffer.byteLength(head))).status, 200);
+        const first = await probe();
+        assert.equal(first.bytes, Buffer.byteLength(head));
+        assert.equal(first.digest, createHash("sha256").update(head).digest("hex"));
+        const n = Buffer.byteLength(head + tail);
+        assert.equal((await post(tail + clock("second"), n, first.digest, "other")).status, 409);
+        assert.equal((await post(tail + clock("second"), n, first.digest)).status, 200);
+        const second = await probe();
+        assert.equal(second.digest, createHash("sha256").update(head + tail).digest("hex"));
+        const stale = await post(tail + clock("old"), n, first.digest);
+        assert.equal(stale.status, 409);
+        assert.equal(stale.headers.get("x-bili-delta-miss"), key);
+        assert.equal((await post(clock("third"), n, second.digest)).status, 200);
+        assert.equal(h.forwarded.length, 3);
+        const final = JSON.stringify(h.forwarded[2].input);
+        assert.match(final, /안녕🌏/);
+        assert.match(final, /call_test/);
+        assert.match(final, /<current_time_reminder>third/);
+        assert.doesNotMatch(final, /<current_time_reminder>(first|second|old)/);
+        assert.ok(h.upstreamHeaders.every((hs) => Object.keys(hs).every((name) => !name.startsWith("x-bili-delta-"))));
+    } finally {
+        await h.close();
+    }
+});
 
 const userTurn = (n: number, text = "hello") => ({ id: `u${n}`, role: "user", contentType: "text", content: text.repeat(400) });
 const assistantTurn = (n: number) => ({ id: `a${n}`, role: "assistant", contentType: "text", content: `model answer ${n}` });

@@ -7,13 +7,21 @@
 
 ## Responsibility
 
-Plugin hosts (dsh threads, pi, opencode, …) re-send the FULL history every turn. This module is the family of mechanisms that skip re-doing the wire work on those turns — parsing, canonical conversion, snapshot pinning — while staying byte-identical to doing it for real. One request always takes exactly one path; the paths are mutually exclusive by construction (shape gate + sticky binding).
+Plugin hosts (dsh threads, pi, opencode, …) normally re-send the full history every turn. This module is the family of mechanisms that skip re-doing the wire work on those turns — parsing, canonical conversion, snapshot pinning — while staying byte-identical to doing it for real. One request always takes exactly one path; the paths are mutually exclusive by construction (shape gate + sticky binding).
 
 ## Principles
 
 - **Hit or full legacy — nothing in between.** Any doubt (bad/stale stamp, shape mismatch, desync, breaker) sends the WHOLE turn down the untouched legacy path, which re-stamps truth so the client converges in one turn.
 - **Degrade, never guess.** A missed verification is a cost, not a license to trust the fast result (availability over performance, #3128).
 - **The fast lane is an optimization of one request, not a new protocol.** pf-*/envelope headers are protocol headers: stripped before upstream (`UPSTREAM_HOP_HEADERS`), never visible to the model endpoint.
+
+## Responses transport before lane selection
+
+Persistent clients can use the loopback-only `GET /__bili/plugin/responses-delta` with a host-private `x-bili-delta-key`. The reply gives the version, byte count and SHA-256 digest of a saved prefix, never its contents. A supporting client POSTs to that path followed by its `/bili/…/responses` route, with `x-bili-delta-keep` set to the length of the **next** prefix in decoded UTF-8 bytes. The prefix ends before the changing clock reminder.
+
+- Seed or edited history: send the full body. On a matching prefix, set `x-bili-delta-base` to its digest and send the remaining bytes, including the new clock and current options. Without support, use the ordinary URL and full body.
+- After decoding, verify the session, route and base, charge the restored size to the request budget and join the bytes **before** normal Responses processing. Only a local `409` with the matching `x-bili-delta-miss` key permits one full resend. No upstream reply triggers a replay.
+- Each proxy engine retains at most 64 prefixes and 64 MiB in memory. This saves local transfer; it still parses the restored request, applies the current folds and uses the normal upstream wire format.
 
 ## How it works
 
@@ -33,7 +41,7 @@ Skips: whole-body `JSON.parse` + `openaiToCore` (v5); `snapshotMessages` prefix 
 
 ## Key entries
 
-`src/server/fastpath.ts` · `src/server/fastpath-scan.ts` (structural scanner) · `src/server/threads-lane.ts` (incremental) · `src/server/snapshot-render.ts` (D-lane) · `src/agent/pf-channel.ts` (client state machine) · `src/agent/incremental-client.ts` · `src/server/lane-decisions.ts` (routing)
+`src/server/responses-delta.ts` (local transport) · `src/server/fastpath.ts` · `src/server/fastpath-scan.ts` (structural scanner) · `src/server/threads-lane.ts` (incremental) · `src/server/snapshot-render.ts` (D-lane) · `src/agent/pf-channel.ts` (client state machine) · `src/agent/incremental-client.ts` · `src/server/lane-decisions.ts` (routing)
 
 ## Related
 

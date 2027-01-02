@@ -1,4 +1,5 @@
 import http from "node:http";
+import type { ResponsesDelta } from "./responses-delta.js";
 import fs from "node:fs";
 import path from "node:path";
 import type { CompressionCore, Config } from "acp-kernel";
@@ -53,6 +54,7 @@ import { pipeline } from "node:stream/promises";
 import { readLogFileLines, readLogLines } from "../log-file-lines.js";
 
 interface AdminCtx {
+    responsesDelta: ResponsesDelta;
     opts: ProxyOptions;
     core: CompressionCore;
     config: Config;

@@ -87,6 +87,7 @@ import { prepareResponses, prepareResponsesCompact } from "./prepare-responses.j
 import { bodyDumpEnabled, isModelDiscoveryPath, isV1InternalControlPlanePath, logDumpFailure, logUnrecognizedPath } from "./observability.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { adminGateDenial, handleAdminRoute, isManagementPath } from "./admin.js";
+import { RESPONSES_DELTA_PATH } from "./responses-delta.js";
 import { handleIncrementalTurn, handleIncrementalProbe, incrementalTurnBodyShape, incrementalTurnsEnabled, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_PATH } from "../incremental-lane.js";
 import { handlePluginRender, PLUGIN_RENDER_PATH } from "../plugin-render.js";
 import { ccrPluginWireOk, storeEffectiveCcr, storeEffectiveImageRescale, type CcrSettings } from "../store.js";
@@ -356,6 +357,18 @@ async function handleRequest(
     const selfLocalPath = selfAddressedLocalPath(req.url ?? "", req.socket.localPort);
     if (selfLocalPath !== undefined) req.url = selfLocalPath;
 
+    // Only this private route can carry a suffix. An older proxy answers
+    // 404 locally even if it replaced the server between probe and POST.
+    let restore: ReturnType<typeof adminCtx.responsesDelta.open>;
+    if (req.url === RESPONSES_DELTA_PATH || req.url?.startsWith(`${RESPONSES_DELTA_PATH}/`)) {
+        if (adminGateDenial(req, opts.host)) {
+            res.writeHead(403).end();
+            return;
+        }
+        restore = adminCtx.responsesDelta.open(req, res);
+        if (!restore) return;
+    }
+
     // #1440 P2 cut 1: the /__bili/* + /__acp/* management surface (security gates +
     // endpoint dispatch) moved to src/server/admin.ts behind the loopback +
     // trusted-origin gate; it answers admin requests itself, and non-admin
@@ -551,6 +564,16 @@ async function handleRequest(
                 protocol = null;
                 log("warn", `decode body failed (${String(decErr)}) - forwarding raw body verbatim to ${maskUrlsInText(upstreamOrigin)}`);
             }
+        }
+        if (restore) {
+            // A partial request may never follow a raw passthrough path.
+            if (passthroughMark || protocol !== "responses") {
+                res.writeHead(400).end();
+                return;
+            }
+            const full = restore(bodyBuffer, admission);
+            if (!full) return;
+            bodyBuffer = full;
         }
     } catch (err) {
         if (decodingSignal.aborted || res.destroyed) return;

@@ -132,6 +132,7 @@ import { BILI_TUNNEL_HEADER, checkTunnelDestination, classifyIp, localMachineIps
 import { decodeRequestBody, DecompressedTooLargeError } from "./content-encoding.js";
 import { dropCompatFieldsJson } from "./compat-drop.js";
 import { handleAdminRoute } from "./server/admin.js";
+import { ResponsesDelta } from "./server/responses-delta.js";
 import { handle } from "./server/handle.js";
 import { bodyDumpEnabled, getUnrecognizedPathStats, isModelDiscoveryPath, logDumpFailure, logUnrecognizedPath } from "./server/observability.js";
 import {
@@ -638,6 +639,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // per-model config. A miss falls back to the prefix table + default.
     void loadRegistry();
     const adminCtx = {
+        responsesDelta: new ResponsesDelta(),
         opts,
         core,
         config,
